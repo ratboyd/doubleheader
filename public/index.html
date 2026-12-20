@@ -1258,6 +1258,7 @@ async function findMatches(){
   document.getElementById('loadingState').style.display='none';
   setNavStatus('','');
   runMatches();
+  trackVisit('search');   // a visitor who actually used the site, not just landed
 }
 
 function setNavStatus(state,msg){ var el=document.getElementById('navStatus');el.textContent=msg;el.className='nav-status'+(state?' '+state:''); }
@@ -1872,8 +1873,32 @@ document.addEventListener('click', function(ev){
   trackOutbound(kind, a.href, city);
 });
 
+// ── VISIT COUNTING ────────────────────────────────────────────────────────────
+// Counts page views and searches on the site's own server (/api/track), so ad
+// blockers that hide visitors from Cloudflare don't hide them here. No cookies:
+// the server turns each visitor into an anonymous code that changes daily.
+// Open the site once with ?notrack=1 to stop counting your own browser
+// (?notrack=0 undoes it).
+function trackVisit(kind){
+  if(!isNetlify())return;
+  var q=new URLSearchParams(location.search);
+  try{
+    if(q.get('notrack')==='1')localStorage.setItem('dh_notrack','1');
+    if(q.get('notrack')==='0')localStorage.removeItem('dh_notrack');
+    if(localStorage.getItem('dh_notrack')==='1')return;
+  }catch(e){}
+  var ref='';
+  try{ var h=new URL(document.referrer).hostname; if(h&&h!==location.hostname)ref=h; }catch(e){}
+  var body=JSON.stringify({kind:kind, ref:ref, src:q.get('utm_source')||q.get('ref')||'', w:window.innerWidth});
+  try{
+    if(navigator.sendBeacon)navigator.sendBeacon('/api/track',new Blob([body],{type:'application/json'}));
+    else fetch('/api/track',{method:'POST',body:body,keepalive:true});
+  }catch(e){}
+}
+
 // Boot
 updateProgress();
+trackVisit('view');
 </script>
 
 <div id="auth-modal" class="hidden">

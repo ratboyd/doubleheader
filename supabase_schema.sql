@@ -72,3 +72,18 @@ create table if not exists public.outbound_clicks (
 );
 alter table public.outbound_clicks enable row level security;
 create index if not exists idx_outbound_clicks_at on public.outbound_clicks(clicked_at);
+
+-- Page views and searches (first-party visit counting) — written by /api/track
+-- with the service role. No cookies, no IP addresses: `visitor` is a hash that
+-- changes daily. RLS on with NO public policies, so the public key can't read it.
+create table if not exists public.page_views (
+  id       uuid primary key default gen_random_uuid(),
+  at       timestamptz default now(),
+  kind     text not null,   -- view | search
+  visitor  text,            -- anonymous daily-rotating code
+  source   text,            -- referring site or ?utm_source= (reddit.com, news.ycombinator.com, ...)
+  country  text,            -- 2-letter country code
+  device   text             -- mobile | tablet | desktop
+);
+alter table public.page_views enable row level security;
+create index if not exists idx_page_views_at on public.page_views(at);
