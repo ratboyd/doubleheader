@@ -141,7 +141,10 @@ export default async (req, context) => {
     // were beyond the cap scroll into view and get alerted as "new" even though
     // the schedule never changed. Fetch up to MAX_PAGES, stopping at the last
     // page or an empty page. (TM hard-caps deep paging at page*size <= 1000.)
-    const MAX_PAGES = 5;
+    // 10 = Ticketmaster's deep-paging ceiling (page*size <= 1000). Most queries
+    // stop after 1-2 pages; only big metros (e.g. NYC MLB: Yankees + Mets = 7
+    // pages) need more, and stopping at 5 silently dropped their late-season games.
+    const MAX_PAGES = 10;
     const startPage = parseInt(page) || 0;
     let rawEvents = [];
     let totalPages = 1;
@@ -182,6 +185,10 @@ export default async (req, context) => {
         city:     venue?.city?.name || "",
         state:    venue?.state?.stateCode || "",
         country:  venue?.country?.countryCode || "",
+        // Venue coordinates: lets the site measure distances (metro radius,
+        // flight vs drive) instead of relying only on city-name lists.
+        lat:      venue?.location?.latitude  ? +venue.location.latitude  : null,
+        lon:      venue?.location?.longitude ? +venue.location.longitude : null,
         url:      ev.url,
         artist:   ev._embedded?.attractions?.[0]?.name || ev.name,
         type:     comedy ? "comedy" : (cls?.segment?.name === "Sports" ? "team" : "artist"),
