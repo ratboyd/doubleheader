@@ -1,6 +1,20 @@
 // netlify/functions/concerts.js
 // Proxies Ticketmaster Discovery API v2 for both music AND sports events
 
+// Standard geohash (base32), used for Ticketmaster's geoPoint parameter.
+function geohash(lat, lon, precision) {
+  const B32 = "0123456789bcdefghjkmnpqrstuvwxyz";
+  const latR = [-90, 90], lonR = [-180, 180];
+  let hash = "", bit = 0, ch = 0, evenBit = true;
+  while (hash.length < precision) {
+    const r = evenBit ? lonR : latR, v = evenBit ? lon : lat, mid = (r[0] + r[1]) / 2;
+    if (v >= mid) { ch = (ch << 1) | 1; r[0] = mid; } else { ch = ch << 1; r[1] = mid; }
+    evenBit = !evenBit;
+    if (++bit === 5) { hash += B32[ch]; bit = 0; ch = 0; }
+  }
+  return hash;
+}
+
 export default async (req, context) => {
   const url    = new URL(req.url);
   const artist  = url.searchParams.get("artist");
@@ -102,6 +116,22 @@ export default async (req, context) => {
   }
 
   if (city && (genre || league || comedy)) params.set("city", city);
+
+  // Metro-area search: ?latlong=lat,lon&radius=km replaces one query per suburb
+  // (Bronx, Flushing, Elmont, Newark...) with ONE query for the whole metro, and
+  // catches suburbs no alias list knows about. TM's supported form is geoPoint
+  // (a geohash); its older latlong param is deprecated.
+  const latlong = url.searchParams.get("latlong");
+  if (latlong && (genre || league || comedy)) {
+    const m = latlong.match(/^(-?\d{1,2}(?:\.\d+)?),(-?\d{1,3}(?:\.\d+)?)$/);
+    if (m) {
+      const km = Math.min(Math.max(parseInt(url.searchParams.get("radius"), 10) || 50, 5), 150);
+      params.delete("city");
+      params.set("geoPoint", geohash(parseFloat(m[1]), parseFloat(m[2]), 7));
+      params.set("radius", String(km));
+      params.set("unit", "km");
+    }
+  }
 
   try {
     // Auto-paginate. TM returns 100 events/page sorted by date; a single team's
