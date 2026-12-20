@@ -1774,41 +1774,6 @@ function clearDateFilter(){
 function updateAnyCityVisibility(){var row=document.getElementById('anyCityRow');if(row)row.style.display=(S.dateStart||S.dateEnd)?'block':'none';}
 function onAnyCityToggle(){S.anyCity=document.getElementById('anyCityCheck').checked;}
 
-async function emailMyMatches(userId, secret) {
-  if (!userId && !secret) {
-    // Get current logged-in user ID (getUser lives in the auth module scope,
-    // exposed here as window._getUser)
-    try { var u = window._getUser ? window._getUser() : null; userId = u && u.id ? u.id : null; } catch(e) {}
-  }
-  if (!cached || !cached.length) return;
-  var windows = cached.map(function(w) {
-    var firstDate = w.events[0] ? w.events[0].date : '';
-    var lastDate  = w.events[w.events.length-1] ? w.events[w.events.length-1].date : '';
-    return {
-      city: w.city,
-      score: w.score,
-      flightHours: w.fh || null,
-      flightUrl: w.flightUrl || (typeof getSkyscannerUrl === 'function' ? getSkyscannerUrl(w.city, firstDate, lastDate) : null),
-      hotelUrl: w.hotelUrl || (typeof getHotelUrl === 'function' ? getHotelUrl(w.city, firstDate, lastDate) : null),
-      events: w.events.map(function(e) {
-        // Pass e.id so send-digest keys this event by the stable TM/SeatGeek id —
-        // the SAME key the scheduled alerts job uses. Without it the manual email
-        // path keyed by URL while the cron keyed by id, so the cron re-alerted
-        // events the user had already seen via the site, every day.
-        return { id: e.id, name: e.name, date: e.date, venue: e.venue || '', city: e.city, url: e.url };
-      })
-    };
-  });
-  // S.home is a plain string (was crashing on .name when a home city was set)
-  var homeCity = S.home ? String(S.home).split(',')[0].trim() : 'Calgary';
-  fetch('/api/send-digest', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ userId: userId, windows: windows, homeCity: homeCity, secret: secret || null })
-  }).then(function(r) { return r.json(); }).then(function(d) {
-    console.log('[email]', d);
-  });
-}
 
 function clearAll(){
   S.cities=[];S.artists=[];S.teams=[];S.genres=[];S.leagues=[];S.home='';

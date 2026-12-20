@@ -1,4 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
+import { sendDigest } from "../lib/digest.js";
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_KEY;
@@ -310,13 +311,14 @@ export const handler = async () => {
     const windows = groupIntoWindows(allEvents, cities, homeCity);
     if (!windows.length) continue;
 
-    const r = await fetch(`${BASE}/api/send-digest`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId: pref.user_id, windows, homeCity }),
-    });
-    const result = await r.json();
-    if (result.ok) sent++;
+    // Called in-process: the old public /api/send-digest endpoint let anyone
+    // trigger emails to any user, so it no longer exists.
+    try {
+      const result = await sendDigest({ userId: pref.user_id, windows, homeCity });
+      sent += result.sent;
+    } catch (e) {
+      console.error('[alerts] digest failed for', pref.user_id, ':', e.message);
+    }
   }
   return { sent };
 };
