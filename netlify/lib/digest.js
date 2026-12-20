@@ -97,11 +97,16 @@ export function buildDigestHtml(windows, homeCity) {
 
     const flightUrl = safeUrl(w.flightUrl), hotelUrl = safeUrl(w.hotelUrl);
     const hours = Number(w.flightHours) > 0 ? Number(w.flightHours) : null;
+    const drive = Number(w.driveHours) > 0 ? Number(w.driveHours) : null;
     const hotelLink = hotelUrl ? `<a href="${esc(hotelUrl)}" style="font-size:11px;color:#d4a843;font-weight:600;text-decoration:none;">Hotels →</a>` : "";
+    const route = homeCity
+      ? `${drive ? "🚗" : "✈"} ${esc(homeCity)} → ${esc(w.city)}`
+      : `${esc(w.city)}`;
+    const timeTag = drive ? `${drive}h drive` : hours ? `${hours}h flight` : "";
     const flightRow = (flightUrl || hotelUrl) ? `
       <div style="margin-top:10px;padding:8px 12px;background:#111;border-radius:6px;display:flex;align-items:center;gap:10px;">
-        <span style="font-size:12px;color:#aaa;">✈ ${esc(homeCity || "YYC")} → ${esc(w.city)}</span>
-        ${hours ? `<span style="font-size:12px;color:#555;">·</span><span style="font-size:12px;color:#888;">${hours}h flight</span>` : ""}
+        <span style="font-size:12px;color:#aaa;">${route}</span>
+        ${timeTag ? `<span style="font-size:12px;color:#555;">·</span><span style="font-size:12px;color:#888;">${timeTag}</span>` : ""}
         ${flightUrl ? `<a href="${esc(flightUrl)}" style="margin-left:auto;font-size:11px;color:#d4a843;font-weight:600;text-decoration:none;">Search flights →</a>` : '<span style="margin-left:auto;"></span>'}
         ${hotelLink}
       </div>` : "";

@@ -30,15 +30,44 @@ const METRO_ALIASES = {
   "Vancouver":     ["Burnaby","Surrey","Abbotsford","Langley","Coquitlam"],
 };
 
-// Approximate flight hours from Calgary — used in email digest display
-const FLIGHT_HOURS = {
-  'las vegas': 2, 'los angeles': 2.5, 'vancouver': 1, 'seattle': 1.5,
-  'portland': 2, 'san francisco': 2.5, 'phoenix': 2.5, 'denver': 2,
-  'dallas': 3, 'houston': 3.5, 'chicago': 3, 'minneapolis': 2.5,
-  'toronto': 4, 'boston': 5, 'new york': 5, 'miami': 6,
-  'atlanta': 5, 'nashville': 4, 'detroit': 4, 'washington': 5,
-  'philadelphia': 5,
-};
+// Metro table shared with the website (public/metros.json): search centre +
+// radius per metro, main airport, country. Replaces a Calgary-only flight table.
+let METROS = null;
+const METRO_BY_NAME = {};
+async function loadMetros() {
+  if (METROS) return;
+  try { METROS = (await (await fetch(`${BASE}/metros.json`)).json()).metros || {}; }
+  catch (e) { METROS = {}; console.error('[alerts] could not load metros.json:', e.message); }
+  for (const [n, m] of Object.entries(METROS)) {
+    METRO_BY_NAME[n.toLowerCase()] = n;
+    for (const a of m.alt || []) METRO_BY_NAME[a.toLowerCase()] = n;
+  }
+}
+function metroFor(name) {
+  return METRO_BY_NAME[String(name || '').split(',')[0].trim().toLowerCase()] || null;
+}
+function km(a, b) {
+  const R = 6371, r = Math.PI / 180;
+  const h = Math.sin((b.lat - a.lat) * r / 2) ** 2 +
+            Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lon - a.lon) * r / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+// Which metro an event belongs to: the area it was searched in, its venue city's
+// name (state-checked), a known suburb, or the metro whose radius contains it.
+function eventMetro(e) {
+  if (e._metro) return e._metro;
+  const city = String(e.city || '').toLowerCase().trim();
+  const byName = METRO_BY_NAME[city];
+  if (byName && (!e.state || !METROS[byName].st || METROS[byName].st === e.state)) return byName;
+  for (const [m, als] of Object.entries(METRO_ALIASES)) if (als.some(a => a.toLowerCase() === city)) return m;
+  if (e.lat != null && e.lon != null) {
+    let best = null, bd = Infinity;
+    for (const [n, m] of Object.entries(METROS)) { const d = km(e, m); if (d <= m.r && d < bd) { bd = d; best = n; } }
+    if (best) return best;
+  }
+  return e.city;
+}
+const SKY_MARKET = { US: ['US', 'en-US', 'USD'], CA: ['CA', 'en-CA', 'CAD'] };
 
 // Artist and team searches are self-scoping (the keyword is the filter) and the
 // concerts function now paginates, so a full season comes back complete.
@@ -51,48 +80,24 @@ async function fetchEvents(keyword, type) {
   } catch(e) { return []; }
 }
 
-// League and genre searches MUST be city-scoped. The global (no-city) call only
-// returns the soonest ~100 listings across the entire league/genre — for MLB
-// that's ~5 days of games — so as today advances, games in the user's cities
-// scroll into the window and re-alert as "new" every day even though the
-// schedule never changed. A per-city call returns that city's complete slate
-// (well under the cap, and fully paginated), so the visible set is stable day
-// to day. Mirrors the website's fetchLeague/fetchGenre expansion.
-async function fetchCityScoped(keyword, type, cityNames) {
+// League / genre searches: ONE request per saved city. A known metro is searched
+// by centre + radius (every suburb venue in one request); unknown places by exact
+// city name. This replaced up to 40 per-suburb requests per league per user every
+// morning, the single biggest drain on the Ticketmaster daily allowance.
+async function fetchAreas(keyword, type, cityNames) {
   const param = type === 'genre' ? 'genre' : 'league';
-  const list = [];
-  const seen = new Set();
-  const add = c => { if (c) { const k = c.toLowerCase(); if (!seen.has(k)) { seen.add(k); list.push(c); } } };
-  // Each city plus its FULL metro-alias list. Sports venues frequently sit in a
-  // suburb/borough that TM tags as its own city — Yankees -> "Bronx", Mets ->
-  // "Flushing" — so a slice of the aliases would query "New York" and miss the
-  // games entirely (TM returns 0 for city=New York). Home city is first in
-  // cityNames, so its aliases are never the ones dropped by the cap.
+  const seen = new Set(), out = [];
   for (const name of cityNames) {
-    add(name);
-    for (const a of (METRO_ALIASES[name] || [])) add(a);
-  }
-  const out = [];
-  for (const city of list.slice(0, 40)) {
+    const base = String(name || '').split(',')[0].trim(); if (!base) continue;
+    const m = metroFor(name), key = (m || base).toLowerCase();
+    if (seen.has(key)) continue; seen.add(key);
+    const q = m ? `&latlong=${METROS[m].lat},${METROS[m].lon}&radius=${METROS[m].r}` : `&city=${encodeURIComponent(base)}`;
     try {
-      const r = await fetch(`${BASE}/api/concerts?${param}=${encodeURIComponent(keyword.toLowerCase())}&city=${encodeURIComponent(city)}`);
-      const d = await r.json();
-      (d.events || []).forEach(e => out.push({ ...e, _keyword: keyword, _type: type }));
-    } catch(e) {}
+      const d = await (await fetch(`${BASE}/api/concerts?${param}=${encodeURIComponent(keyword.toLowerCase())}${q}`)).json();
+      (d.events || []).forEach(e => out.push({ ...e, _keyword: keyword, _type: type, _metro: m || base }));
+    } catch (e) {}
   }
   return out;
-}
-
-// Expand each saved city into its metro alias list for matching
-function buildCityList(savedCityNames) {
-  const list = [];
-  for (const name of savedCityNames) {
-    list.push({ metro: name, alias: name.toLowerCase() });
-    for (const a of (METRO_ALIASES[name] || [])) {
-      list.push({ metro: name, alias: a.toLowerCase() });
-    }
-  }
-  return list;
 }
 
 // Canonical identity for a game/show, used to collapse the multiple Ticketmaster
@@ -145,16 +150,9 @@ function eventAct(ev) {
 }
 
 function groupIntoWindows(events, cities, homeCity) {
-  const cityList = buildCityList(cities.map(c => c.name));
-
-  // Filter to saved cities (metro-aware)
-  const matched = events.filter(e => {
-    if (!e.date) return false;
-    const evCity = (e.city || '').toLowerCase().trim();
-    return cityList.some(c =>
-      c.alias === evCity || evCity.includes(c.alias) || c.alias.includes(evCity)
-    );
-  });
+  // The user's cities as metros where known (else their typed name)
+  const wanted = new Set(cities.map(c => (metroFor(c.name) || String(c.name).split(',')[0].trim()).toLowerCase()));
+  const matched = events.filter(e => e.date && wanted.has(String(eventMetro(e)).toLowerCase()));
 
   matched.sort((a, b) => {
     const cc = a.city.localeCompare(b.city);
@@ -164,13 +162,8 @@ function groupIntoWindows(events, cities, homeCity) {
   const byWin = {};
   for (const e of matched) {
     const d = new Date(e.date + 'T12:00:00');
-    const evCity = (e.city || '').toLowerCase().trim();
-
-    // Resolve to metro name so Inglewood events group under "Los Angeles"
-    const cityEntry = cityList.find(c =>
-      c.alias === evCity || evCity.includes(c.alias) || c.alias.includes(evCity)
-    );
-    const metroName = cityEntry ? cityEntry.metro : e.city;
+    // Metro label, so Inglewood / Anaheim / Bronx group under their metro
+    const metroName = eventMetro(e);
 
     // Find open window in same metro within 3 days
     let bestKey = null, bestGap = Infinity;
@@ -213,14 +206,9 @@ function groupIntoWindows(events, cities, homeCity) {
     }
   }
 
-  const IATA = {
-    'calgary':'YYC','las vegas':'LAS','vancouver':'YVR','toronto':'YYZ','boston':'BOS',
-    'dallas':'DFW','seattle':'SEA','detroit':'DTW','denver':'DEN','chicago':'ORD',
-    'new york':'JFK','los angeles':'LAX','miami':'MIA','nashville':'BNA',
-    'atlanta':'ATL','houston':'IAH','phoenix':'PHX','portland':'PDX',
-    'minneapolis':'MSP','san francisco':'SFO','washington':'DCA','philadelphia':'PHL',
-  };
-  const homeIATA = IATA[(homeCity || 'Calgary').toLowerCase()] || 'YYC';
+  // Travel is computed from the user's own home metro. (Previously every user
+  // was assumed to fly from Calgary, and an unknown home silently became YYC.)
+  const home = METROS[metroFor(homeCity)] || null;
 
   const allWindows = Object.values(byWin);
 
@@ -261,26 +249,32 @@ function groupIntoWindows(events, cities, homeCity) {
   const BOOKING_AID  = process.env.BOOKING_AFFILIATE_AID;
   for (const w of windows) {
     w.events.sort((a, b) => a.date.localeCompare(b.date));
-    const destIATA = IATA[w.city.toLowerCase()];
+    const dest = METROS[w.city] || null;
     const firstDate = w.events[0]?.date;
     const lastDate  = w.events[w.events.length - 1]?.date;
     if (firstDate && lastDate) {
       const d1 = new Date(new Date(firstDate + 'T12:00:00').getTime() - 86400000).toISOString().split('T')[0];
       const d2 = new Date(new Date(lastDate  + 'T12:00:00').getTime() + 86400000).toISOString().split('T')[0];
-      if (destIATA) {
-        w.flightUrl = `https://www.skyscanner.net/g/referrals/v1/flights/day-view/${homeIATA}/${destIATA}/?outboundaltsenabled=false&inboundaltsenabled=false&adults=1&currency=CAD&outboundDate=${d1}&inboundDate=${d2}`
+      const dist = home && dest ? km(home, dest) : null;
+      if (dist != null && dist >= 60 && dist < 300) {
+        w.driveHours = Math.max(0.5, Math.round(dist * 1.2 / 95 * 2) / 2);
+      } else if (dist != null && dist >= 300) {
+        const mk = SKY_MARKET[home.cc] || SKY_MARKET.US;
+        w.flightHours = Math.round((dist / 830 + 0.5) * 2) / 2;
+        w.flightUrl = `https://www.skyscanner.net/g/referrals/v1/flights/day-view/?origin=${home.iata}&destination=${dest.iata}`
+          + `&outboundDate=${d1}&inboundDate=${d2}&adults=1&cabinclass=economy&market=${mk[0]}&locale=${mk[1]}&currency=${mk[2]}`
           + (SKY_PARTNER ? `&mediaPartnerId=${encodeURIComponent(SKY_PARTNER)}` : '');
       }
       // Hotel link: check in the day before the first event, out the day after the last
       w.hotelUrl = `https://www.booking.com/searchresults.html?ss=${encodeURIComponent(w.city)}&checkin=${d1}&checkout=${d2}&group_adults=1&no_rooms=1`
         + (BOOKING_AID ? `&aid=${encodeURIComponent(BOOKING_AID)}` : '');
     }
-    w.flightHours = FLIGHT_HOURS[w.city.toLowerCase()] || null;
   }
   return windows;
 }
 
 export const handler = async () => {
+  await loadMetros();
   const { data: prefs } = await supabase.from('user_preferences').select('*');
   if (!prefs?.length) return { sent: 0 };
 
@@ -297,16 +291,18 @@ export const handler = async () => {
     if (!userEmail) continue;
 
     const cities   = (pref.travel_cities || []).map(name => ({ name }));
-    const homeCity = pref.home_city ? pref.home_city.split(',')[0].trim() : 'Calgary';
-    // City names for scoping league/genre searches: home + every saved travel city
-    const cityNames = [homeCity, ...(pref.travel_cities || [])];
+    const homeCity = pref.home_city ? pref.home_city.split(',')[0].trim() : '';
+    // Areas for league/genre searches: the saved travel cities. (The home city
+    // used to be searched too, but digests only include travel cities, so those
+    // requests were pure waste.)
+    const cityNames = pref.travel_cities || [];
 
     // Fetch events for every saved artist, team, genre, and league
     const allEvents = [];
     for (const artist of artists) allEvents.push(...await fetchEvents(artist, 'artist'));
     for (const team   of teams)   allEvents.push(...await fetchEvents(team,   'team'));
-    for (const genre  of genres)  allEvents.push(...await fetchCityScoped(genre,  'genre',  cityNames));
-    for (const league of leagues) allEvents.push(...await fetchCityScoped(league, 'league', cityNames));
+    for (const genre  of genres)  allEvents.push(...await fetchAreas(genre,  'genre',  cityNames));
+    for (const league of leagues) allEvents.push(...await fetchAreas(league, 'league', cityNames));
 
     const windows = groupIntoWindows(allEvents, cities, homeCity);
     if (!windows.length) continue;

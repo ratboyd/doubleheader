@@ -535,67 +535,159 @@ function parseMatchup(title){
 // ── SCORING WEIGHTS ────────────────────────────────────────────────────────────
 var WEIGHT = { artist:1.0, team:1.0, genre:0.5, league:0.5 };
 
-// ── FLIGHT DATA FROM YYC ──────────────────────────────────────────────────────
-var YYC = {
-  'Vancouver':1.2,'Victoria':1.1,'Kelowna':0.8,'Edmonton':0.7,'Saskatoon':1.3,
-  'Regina':1.5,'Winnipeg':2.1,'Toronto':3.8,'Ottawa':4.0,'Montreal':4.2,'Halifax':4.8,
-  'Las Vegas':2.1,'Los Angeles':2.8,'Inglewood':2.8,'Anaheim':2.9,
-  'San Francisco':2.5,'San Jose':2.6,'Phoenix':2.4,'Glendale':2.4,
-  'Seattle':1.5,'Denver':2.3,'Dallas':3.2,'Fort Worth':3.2,'Houston':3.5,
-  'Minneapolis':3.0,'Saint Paul':3.0,'Chicago':3.5,'Nashville':3.8,
-  'Atlanta':4.2,'New York':4.5,'Newark':4.6,'Boston':4.8,'Washington':4.6,
-  'Philadelphia':4.7,'Miami':4.8,'Tampa':4.6,'Orlando':4.7,'Salt Lake City':2.0,
-  'Boise':1.8,'Portland':2.0,'Indianapolis':3.4,'Pittsburgh':4.1,'Charlotte':4.3,
-  'Buffalo':4.3,'Detroit':3.8,'Milwaukee':3.5,'Cleveland':3.9,'Kansas City':3.2,
-  'St. Louis':3.3,'New Orleans':4.2,'Austin':3.4,'El Paso':3.0,'Albuquerque':2.8,
-  'Baltimore':4.5,'Gainesville':4.6,'Calgary':0
-};
+// ── METROS, DISTANCES & TRAVEL ────────────────────────────────────────────────
+// public/metros.json: per metro a search centre + radius (sized from where its
+// pro venues actually are), main airport and country. Drives metro-area event
+// search, flight/drive estimates from ANY home city, and flight links.
+// (Replaces a Calgary-only flight-time table: flights only worked from YYC.)
+var METROS = {};          // "Dallas" -> {lat, lon, r, iata, cc, st, alt}
+var METRO_BY_NAME = {};   // lowercase name or alternate name -> metro name
+var metrosReady = fetch('/metros.json').then(function(r){ return r.json(); }).then(function(d){
+  METROS = d.metros || {};
+  Object.keys(METROS).forEach(function(n){
+    METRO_BY_NAME[n.toLowerCase()] = n;
+    (METROS[n].alt || []).forEach(function(a){ METRO_BY_NAME[a.toLowerCase()] = n; });
+  });
+}).catch(function(){ /* offline / file mode: falls back to METRO_ALIASES name matching */ });
 
-function getFlight(city) {
+function kmBetween(a, b){
+  var R = 6371, toR = Math.PI / 180;
+  var dLa = (b.lat - a.lat) * toR, dLo = (b.lon - a.lon) * toR;
+  var h = Math.sin(dLa/2)*Math.sin(dLa/2) + Math.cos(a.lat*toR)*Math.cos(b.lat*toR)*Math.sin(dLo/2)*Math.sin(dLo/2);
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+// Full state/province names -> codes, so "Toronto, Ontario" and "Austin, Texas"
+// are checked the same as "Toronto, ON".
+var REGION_CODES = (function(){
+  var m = {}, src = 'AL Alabama|AK Alaska|AZ Arizona|AR Arkansas|CA California|CO Colorado|CT Connecticut|DE Delaware|DC District of Columbia|FL Florida|GA Georgia|HI Hawaii|ID Idaho|IL Illinois|IN Indiana|IA Iowa|KS Kansas|KY Kentucky|LA Louisiana|ME Maine|MD Maryland|MA Massachusetts|MI Michigan|MN Minnesota|MS Mississippi|MO Missouri|MT Montana|NE Nebraska|NV Nevada|NH New Hampshire|NJ New Jersey|NM New Mexico|NY New York|NC North Carolina|ND North Dakota|OH Ohio|OK Oklahoma|OR Oregon|PA Pennsylvania|RI Rhode Island|SC South Carolina|SD South Dakota|TN Tennessee|TX Texas|UT Utah|VT Vermont|VA Virginia|WA Washington|WV West Virginia|WI Wisconsin|WY Wyoming|AB Alberta|BC British Columbia|MB Manitoba|NB New Brunswick|NL Newfoundland and Labrador|NS Nova Scotia|ON Ontario|PE Prince Edward Island|QC Quebec|SK Saskatchewan';
+  src.split('|').forEach(function(x){ m[x.slice(3).toUpperCase()] = x.slice(0, 2); });
+  m['QUÉBEC'] = 'QC';
+  return m;
+})();
+
+// Does the part after the comma ("AB", "Texas", "USA", "United Kingdom") fit metro m?
+function suffixFits(m, sfx){
+  var s = String(sfx || '').trim().toUpperCase(); if (!s) return true;
+  var M = METROS[m] || {}, code = REGION_CODES[s] || s;
+  var states = METRO_STATES[m] || (M.st ? [M.st] : []);
+  if (states.indexOf(code) >= 0 || code === M.st) return true;
+  if (M.cc === 'US' && ['US','USA','U.S.','U.S.A.','UNITED STATES','UNITED STATES OF AMERICA'].indexOf(s) >= 0) return true;
+  if (M.cc === 'CA' && ['CA','CAN','CANADA'].indexOf(s) >= 0) return true;
+  return false;   // another state, province or country: London, United Kingdom is not London, ON
+}
+
+// Is the user's home in the US/Canada (the only places we have event data)?
+// From detected location if any, else the typed suffix; no suffix = assume yes.
+function homeInNorthAmerica(){
+  if (S.homeGeo && S.homeGeo.label === S.home && S.homeCC) return S.homeCC === 'US' || S.homeCC === 'CA';
+  var parts = String(S.home || '').split(','); if (parts.length < 2) return true;
+  var s = parts.slice(1).join(',').trim().toUpperCase();
+  return !!REGION_CODES[s] || Object.keys(REGION_CODES).some(function(k){ return REGION_CODES[k] === s; }) ||
+    ['US','USA','U.S.','U.S.A.','UNITED STATES','UNITED STATES OF AMERICA','CA','CAN','CANADA'].indexOf(s) >= 0;
+}
+
+// A place name the user typed ("Airdrie, AB", "NYC", "Fort Worth") -> metro name, or null.
+function metroFor(name){
+  var parts = String(name || '').split(',');
+  var base = parts[0].trim().toLowerCase();
+  if (!base) return null;
+  var m = METRO_BY_NAME[base] || null;
+  if (!m) { var viaAlias = resolveMetro(base, ''); m = (METROS[viaAlias] || METRO_ALIASES[viaAlias]) ? viaAlias : null; }
+  if (m && parts.length > 1 && !suffixFits(m, parts.slice(1).join(','))) return null;
+  return m;
+}
+
+// Is a venue's state/province plausible for this metro? (Vancouver WA is not
+// Vancouver BC; Kansas City KS venues fail this and are placed by coordinates.)
+function metroStateOk(m, st){
+  if (!st) return true;
+  var ok = METRO_STATES[m] || (METROS[m] && METROS[m].st ? [METROS[m].st] : null);
+  return !ok || ok.indexOf(String(st).toUpperCase()) >= 0;
+}
+
+// Which metro an EVENT belongs to: the metro it was searched in, else its venue
+// city's name (state-checked), else a known suburb, else the nearest metro whose
+// radius contains the venue's coordinates. Falls back to the raw city.
+function eventMetro(e){
+  if (e.metro) return e.metro;
+  var cl = String(e.city || '').toLowerCase().trim();
+  var byName = METRO_BY_NAME[cl];
+  if (byName && metroStateOk(byName, e.state)) return byName;
+  var viaAlias = resolveMetro(e.city, e.state);
+  if (METROS[viaAlias] || METRO_ALIASES[viaAlias]) return viaAlias;
+  if (e.lat != null && e.lon != null) {
+    var best = null, bd = Infinity;
+    Object.keys(METROS).forEach(function(n){
+      var d = kmBetween(e, METROS[n]);
+      if (d <= METROS[n].r && d < bd) { bd = d; best = n; }
+    });
+    if (best) return best;
+  }
+  return e.city;
+}
+
+// Where the user travels FROM: their typed home's metro if known; otherwise
+// their detected location (nearest metro airport within 250 km, if any).
+function homeOrigin(){
   if (!S.home) return null;
-  var h = S.home.toLowerCase();
-  if (!h.includes('calgary') && !h.includes('yyc')) return null;
-  var cl = city.toLowerCase();
-  for (var k in YYC) {
-    if (cl === k.toLowerCase() || cl.includes(k.toLowerCase()) || k.toLowerCase().includes(cl))
-      return YYC[k];
+  var m = metroFor(S.home);
+  if (m && METROS[m]) return {metro: m, iata: METROS[m].iata, lat: METROS[m].lat, lon: METROS[m].lon, cc: METROS[m].cc};
+  if (S.homeGeo && S.homeGeo.label === S.home) {
+    var o = {lat: S.homeGeo.lat, lon: S.homeGeo.lon, cc: S.homeCC || null};
+    var best = null, bd = Infinity;
+    Object.keys(METROS).forEach(function(n){ var d = kmBetween(o, METROS[n]); if (d < bd) { bd = d; best = n; } });
+    if (best && bd <= 250) { o.metro = (bd <= METROS[best].r) ? best : null; o.iata = METROS[best].iata; o.cc = o.cc || METROS[best].cc; }
+    return o;
   }
-  return null;
+  return {lat: null, lon: null};   // home typed but unknown to us
 }
 
-// City name → IATA airport code (major North American cities)
-var CITY_IATA = {
-  'calgary':'YYC','edmonton':'YEG','vancouver':'YVR','victoria':'YYJ','kelowna':'YLW',
-  'kamloops':'YKA','saskatoon':'YXE','regina':'YQR','winnipeg':'YWG','thunder bay':'YQT',
-  'toronto':'YYZ','ottawa':'YOW','montreal':'YUL','quebec city':'YQB','halifax':'YHZ',
-  'moncton':'YQM','hamilton':'YHM','london':'YXU','windsor':'YQG',
-  'las vegas':'LAS','los angeles':'LAX','inglewood':'LAX','anaheim':'LAX',
-  'san francisco':'SFO','san jose':'SJC','seattle':'SEA','portland':'PDX',
-  'phoenix':'PHX','glendale':'PHX','denver':'DEN','salt lake city':'SLC',
-  'boise':'BOI','albuquerque':'ABQ','el paso':'ELP','dallas':'DFW',
-  'fort worth':'DFW','houston':'IAH','austin':'AUS','san antonio':'SAT',
-  'minneapolis':'MSP','saint paul':'MSP','chicago':'ORD','milwaukee':'MKE',
-  'indianapolis':'IND','detroit':'DTW','cleveland':'CLE','columbus':'CMH',
-  'pittsburgh':'PIT','philadelphia':'PHL','new york':'JFK','newark':'EWR',
-  'buffalo':'BUF','boston':'BOS','washington':'IAD','baltimore':'BWI',
-  'charlotte':'CLT','raleigh':'RDU','nashville':'BNA','memphis':'MEM',
-  'atlanta':'ATL','orlando':'MCO','tampa':'TPA','miami':'MIA',
-  'new orleans':'MSY','kansas city':'MCI','st. louis':'STL',
-  'baton rouge':'BTR','birmingham':'BHM','gainesville':'GNV','ann arbor':'DTW',
-  'abbotsford':'YXX','vancouver':'YVR',
+// Getting from home to a trip city: {kind:'home'} | {kind:'drive',hours} |
+// {kind:'fly',hours?,origin,dest?} | null (no home city set).
+function travelInfo(city){
+  var o = homeOrigin(); if (!o) return null;
+  var dm = metroFor(city) || (METROS[city] ? city : null);
+  if (o.metro && dm && o.metro === dm) return {kind: 'home'};
+  var dest = dm && METROS[dm];
+  if (o.lat == null || !dest) return {kind: 'fly', origin: o, dest: dm};
+  var km = kmBetween(o, dest);
+  if (km < 60) return {kind: 'home'};
+  if (km < 300) return {kind: 'drive', hours: Math.max(0.5, Math.round(km * 1.2 / 95 * 2) / 2)};
+  return {kind: 'fly', hours: Math.round((km / 830 + 0.5) * 2) / 2, origin: o, dest: dm};
+}
+
+// Skyscanner market / locale / currency by the traveller's country.
+var SKY_MARKET = {
+  US: ['US','en-US','USD'], CA: ['CA','en-CA','CAD'], GB: ['UK','en-GB','GBP'], IE: ['IE','en-GB','EUR'],
+  AU: ['AU','en-AU','AUD'], NZ: ['NZ','en-GB','NZD'], MX: ['MX','es-MX','MXN'], DE: ['DE','de-DE','EUR'],
+  FR: ['FR','fr-FR','EUR'], ES: ['ES','es-ES','EUR'], IT: ['IT','it-IT','EUR'], NL: ['NL','nl-NL','EUR'],
+  JP: ['JP','ja-JP','JPY']
 };
 
-function getCityIATA(city) {
-  var cl = city.toLowerCase().trim();
-  if (CITY_IATA[cl]) return CITY_IATA[cl];
-  // Fuzzy match
-  for (var k in CITY_IATA) {
-    if (cl.includes(k) || k.includes(cl)) return CITY_IATA[k];
-  }
-  return cl.toUpperCase().slice(0,3); // fallback
+function shiftDay(dateStr, days){
+  var d = new Date(dateStr + 'T12:00:00'); d.setDate(d.getDate() + days);
+  return d.toISOString().split('T')[0];
 }
 
-
+// Flight search link for a trip: fly in the day before the first event, out the
+// day after the last. Skyscanner (affiliate) when both airports are known;
+// otherwise a Google Flights search by place name — never a made-up airport code.
+function getFlightUrl(city, firstDate, lastDate){
+  var t = travelInfo(city);
+  if (!t || t.kind !== 'fly' || !firstDate) return '';
+  var out = shiftDay(firstDate, -1), back = shiftDay(lastDate || firstDate, 1);
+  if (t.origin && t.origin.iata && t.dest && METROS[t.dest]) {
+    var mk = SKY_MARKET[t.origin.cc] || SKY_MARKET.US;
+    var u = 'https://www.skyscanner.net/g/referrals/v1/flights/day-view/?origin=' + t.origin.iata +
+            '&destination=' + METROS[t.dest].iata + '&outboundDate=' + out + '&inboundDate=' + back +
+            '&adults=1&cabinclass=economy&market=' + mk[0] + '&locale=' + mk[1] + '&currency=' + mk[2];
+    if (AFFIL.skyscannerPartnerId) u += '&mediaPartnerId=' + encodeURIComponent(AFFIL.skyscannerPartnerId);
+    return u;
+  }
+  return 'https://www.google.com/travel/flights?q=' + encodeURIComponent(
+    'Flights from ' + String(S.home).split(',')[0].trim() + ' to ' + city + ' on ' + out + ' returning ' + back);
+}
 
 function formatCardDate(d1, d2) {
   const days = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
@@ -606,32 +698,6 @@ function formatCardDate(d1, d2) {
   const end = new Date(d2 + 'T12:00:00');
   const endStr = days[end.getDay()] + ' ' + months[end.getMonth()] + ' ' + end.getDate();
   return startStr + ' – ' + endStr + ', ' + end.getFullYear();
-}
-
-function getSkyscannerUrl(city, firstDate, lastDate) {
-  var originCity = S.home ? S.home.split(',')[0].trim() : 'Calgary';
-  var originIATA = getCityIATA(originCity);
-  var destIATA   = getCityIATA(city);
-  var base = 'https://www.skyscanner.net/g/referrals/v1/flights/day-view/';
-
-  if (!originIATA || !destIATA || originIATA === destIATA || !firstDate) return '';
-
-  // Fly in the day before first event, fly out the day after last event
-  function shiftDate(dateStr, days) {
-    var d = new Date(dateStr + 'T12:00:00');
-    d.setDate(d.getDate() + days);
-    return d.toISOString().split('T')[0];
-  }
-
-  var inbound  = shiftDate(firstDate, -1);
-  var outbound = lastDate ? shiftDate(lastDate, 1) : shiftDate(firstDate, 1);
-
-  var params = '?origin=' + originIATA + '&destination=' + destIATA;
-  params += '&outboundDate=' + inbound;
-  params += '&inboundDate=' + outbound;
-  params += '&adults=1&cabinclass=economy&market=CA&locale=en-CA&currency=CAD';
-  if (AFFIL.skyscannerPartnerId) params += '&mediaPartnerId=' + encodeURIComponent(AFFIL.skyscannerPartnerId);
-  return base + params;
 }
 
 // Booking.com hotel search for the trip window: check in the day before the
@@ -664,12 +730,21 @@ function tryGeo() {
     fetch('https://nominatim.openstreetmap.org/reverse?format=json&lat='+lat+'&lon='+lng)
       .then(function(r){ return r.json(); })
       .then(function(data) {
-        var city = data.address.city || data.address.town || data.address.village || data.address.county || '';
-        var state = data.address.state || '';
-        var country = data.address.country_code === 'ca' ? ', AB' :
-                      data.address.state_code ? ', ' + data.address.state_code : '';
+        var a = data.address || {};
+        var city = a.city || a.town || a.village || a.county || '';
+        // Region from the ISO code ("CA-ON", "US-TX"). This used to append ", AB"
+        // to EVERY Canadian city, so Toronto became "Toronto, AB".
+        var iso = a['ISO3166-2-lvl4'] || '';
+        var cc = String(a.country_code || '').toUpperCase();
+        var region = iso.indexOf('-') > 0 ? iso.split('-')[1] : '';
+        var suffix = (cc === 'US' || cc === 'CA') ? (region ? ', ' + region : '') : (a.country ? ', ' + a.country : '');
         if (city) {
-          document.getElementById('homeInput').value = city + country;
+          var label = city + suffix;
+          // Keep the coordinates: they give travel estimates from towns that
+          // aren't in our metro list, and from outside North America.
+          S.homeGeo = {lat: parseFloat(lat), lon: parseFloat(lng), label: label};
+          S.homeCC = cc;
+          document.getElementById('homeInput').value = label;
           updateProgress();
           btn.textContent = '✓ Location set';
           setTimeout(function(){ btn.style.display='none'; }, 1500);
@@ -955,34 +1030,56 @@ function isNetlify(){
 // queries its stadium suburbs; all-at-once trips Ticketmaster's ~5 req/s limit.
 // Each request fails independently — previously one bad city inside a shared
 // try/catch silently skipped every city after it.
-async function fetchPooled(urls, limit, onData){
+async function fetchPooled(items, limit, onData){
   var next=0;
   async function worker(){
-    while(next<urls.length){
-      var u=urls[next++];
-      try{ var r=await fetch(u); onData(await r.json()); }catch(e){}
+    while(next<items.length){
+      var it=items[next++];
+      try{ var r=await fetch(it.url); onData(await r.json(), it); }catch(e){}
     }
   }
   var workers=[];
-  for(var k=0;k<Math.min(limit,urls.length);k++)workers.push(worker());
+  for(var k=0;k<Math.min(limit,items.length);k++)workers.push(worker());
   await Promise.all(workers);
 }
 
-// Cities to query for a broad (genre/league) search: home + every saved city,
-// then each one's suburbs. Suburb lists are ordered pro-venue first, and travel
-// cities' suburbs go before home's (Calgary's are small towns) so the budget
-// isn't spent before reaching e.g. the Bronx and Flushing.
-function broadSearchCities(cities){
-  var list=[],seen={};
-  function add(c){ c=String(c||'').split(',')[0].trim(); var k=c.toLowerCase(); if(c&&!seen[k]){ seen[k]=true; list.push(c); } }
-  var home=S.home?String(S.home).split(',')[0].trim():'';
-  add(home);
-  cities.forEach(function(c){ add(c&&c.name||c); });
-  var travel=list.filter(function(c){return c!==home;});
-  travel.concat(home?[home]:[]).forEach(function(c){
-    (METRO_ALIASES[metroKey(c)]||[]).slice(0,6).forEach(add);
+// What to search for a broad (genre/league/comedy) follow: ONE area per place the
+// user picked (home + travel cities). A known metro is searched by centre + radius,
+// which covers every suburb venue in a single request — previously each metro was
+// up to 7 separate city searches (Bronx, Flushing, Elmont, ...), the main drain on
+// the daily Ticketmaster allowance. A detected home location outside our metro
+// list is searched around its coordinates; anything else by exact city name.
+function searchAreas(cities){
+  var out=[], seen={};
+  // A home outside the US/Canada is only a flight origin, never a search area
+  // ("London, United Kingdom" would otherwise search London, Ontario).
+  [homeInNorthAmerica()?S.home:''].concat(cities.map(function(c){ return c&&c.name||c; })).forEach(function(raw){
+    var base=String(raw||'').split(',')[0].trim(); if(!base) return;
+    var m=metroFor(raw);
+    var key=(m||base).toLowerCase(); if(seen[key]) return; seen[key]=true;
+    if(m&&METROS[m]) out.push({metro:m, q:'&latlong='+METROS[m].lat+','+METROS[m].lon+'&radius='+METROS[m].r});
+    // (only inside the US/Canada: Ticketmaster here covers no other countries)
+    else if(raw===S.home&&S.homeGeo&&S.homeGeo.label===S.home&&(S.homeCC==='US'||S.homeCC==='CA')) out.push({metro:base, q:'&latlong='+S.homeGeo.lat.toFixed(4)+','+S.homeGeo.lon.toFixed(4)+'&radius=50'});
+    else out.push({metro:m||null, q:'&city='+encodeURIComponent(base)});
   });
-  return list.slice(0,30);
+  return out.slice(0,12);
+}
+
+// Run one broad search (e.g. 'genre=country') across the user's areas, tagging
+// each result with the area it was found in. The nationwide call only runs in
+// "any city" mode — otherwise its results were all filtered out anyway.
+async function fetchBroad(param, dateParams, cities, toEvent){
+  var items=searchAreas(cities).map(function(a){
+    return {url:'/api/concerts?'+param+a.q+(dateParams||''), metro:a.metro};
+  });
+  if(S.anyCity) items.unshift({url:'/api/concerts?'+param+(dateParams||''), metro:null});
+  var results=[];
+  await fetchPooled(items,3,function(data,it){
+    (data.events||[]).forEach(function(ev){
+      var e=toEvent(ev); e.metro=it.metro; e.lat=ev.lat; e.lon=ev.lon; results.push(e);
+    });
+  });
+  return results;
 }
 async function fetchConcerts(artist,startDate,endDate){
   if(!isNetlify()) return getMockEvents('artist', artist);
@@ -990,7 +1087,7 @@ async function fetchConcerts(artist,startDate,endDate){
     var r=await fetch('/api/concerts?artist='+encodeURIComponent(artist)+(startDate?'&startDate='+startDate:'')+(endDate?'&endDate='+endDate:''));
     var data=await r.json();
     return (data.events||[]).map(function(ev){
-      return {id:ev.id,city:ev.city,state:ev.state,date:ev.date,name:ev.artist||artist,type:'artist',venue:ev.venue,url:ev.url,broadMatch:false,weight:1.0};
+      return {id:ev.id,city:ev.city,state:ev.state,lat:ev.lat,lon:ev.lon,date:ev.date,name:ev.artist||artist,type:'artist',venue:ev.venue,url:ev.url,broadMatch:false,weight:1.0};
     });
   }catch(e){ return getMockEvents('artist',artist); }
 }
@@ -1024,7 +1121,7 @@ async function fetchTeamGames(team,startDate,endDate){
     var data=await r.json();
     var today=new Date().toISOString().split('T')[0];
     return (data.events||[]).filter(function(ev){return ev.date>=today;}).map(function(ev){
-      return {id:ev.id,city:ev.city,state:ev.state,date:ev.date,name:team,type:'team',venue:ev.venue,url:ev.url,note:ev.name,broadMatch:false,weight:1.0};
+      return {id:ev.id,city:ev.city,state:ev.state,lat:ev.lat,lon:ev.lon,date:ev.date,name:team,type:'team',venue:ev.venue,url:ev.url,note:ev.name,broadMatch:false,weight:1.0};
     });
   }catch(e){ return getMockEvents('team',team); }
 }
@@ -1037,87 +1134,31 @@ function toggleComedy(){
 
 async function fetchComedy(cities){
   if(!isNetlify()) return [];
-  var results=[];
-  function pushEvs(data){
-    (data.events||[]).forEach(function(ev){
-      results.push({id:ev.id,city:ev.city,state:ev.state,date:ev.date,name:ev.artist||ev.name,type:'comedy',venue:ev.venue,url:ev.url,broadMatch:false,weight:1.0});
-    });
-  }
   try{
-    // Global call: catches major markets
-    var r0=await fetch('/api/concerts?comedy=1');
-    pushEvs(await r0.json());
-    // Per-city calls for user's saved cities
-    var cityList=cities.concat(S.home?[S.home.split(',')[0].trim()]:[]).slice(0,6);
-    for(var i=0;i<cityList.length;i++){
-      var r=await fetch('/api/concerts?comedy=1&city='+encodeURIComponent(cityList[i]));
-      pushEvs(await r.json());
-    }
-  }catch(e){}
-  return results;
+    return await fetchBroad('comedy=1','',cities,function(ev){
+      return {id:ev.id,city:ev.city,state:ev.state,date:ev.date,name:ev.artist||ev.name,type:'comedy',venue:ev.venue,url:ev.url,broadMatch:false,weight:1.0};
+    });
+  }catch(e){ return []; }
 }
 
 async function fetchGenre(genre, cities, startDate, endDate){
   if(!isNetlify()) return []; // genres only in live mode
-  var results=[];
-  function pushEvs(data){
-    (data.events||[]).forEach(function(ev){
-      results.push({id:ev.id,city:ev.city,state:ev.state,date:ev.date,name:ev.artist||ev.name,type:'artist',venue:ev.venue,url:ev.url,broadMatch:true,broadLabel:genre,weight:0.5});
-    });
-  }
-  // Date params ensure the TM 100-event cap covers the user's actual window,
-  // not a random slice of the full year.
   var dateParams=(startDate?'&startDate='+startDate:'')+(endDate?'&endDate='+endDate:'');
   try{
-    // Global call: catches major markets
-    var r0=await fetch('/api/concerts?genre='+encodeURIComponent(genre.toLowerCase())+dateParams);
-    pushEvs(await r0.json());
-    // Per-city calls expanded with metro aliases: e.g. Dallas user also searches
-    // Arlington (Globe Life Field) and Fort Worth (Billy Bob's Texas) so suburban
-    // venues aren't missed by the exact-city TM filter.
-    // User's own cities first (home + every saved travel city). A city-scoped TM
-    // query stays under the 100-result cap and returns that city's COMPLETE slate,
-    // so each saved city needs its own call. The global call above only covers the
-    // soonest ~week (MLB is ~15 games/day, filling the cap fast), so any user city
-    // that doesn't get its own per-city call falls back to that week — too few games.
-    // Previously only the first 3 suburbs per metro were queried — for New York
-    // that was Newark/Wantagh/East Hartford, skipping the Bronx and Flushing.
-    await fetchPooled(broadSearchCities(cities).map(function(c){
-      return '/api/concerts?genre='+encodeURIComponent(genre.toLowerCase())+'&city='+encodeURIComponent(c)+dateParams;
-    }),3,pushEvs);
-  }catch(e){}
-  return results;
+    return await fetchBroad('genre='+encodeURIComponent(genre.toLowerCase()),dateParams,cities,function(ev){
+      return {id:ev.id,city:ev.city,state:ev.state,date:ev.date,name:ev.artist||ev.name,type:'artist',venue:ev.venue,url:ev.url,broadMatch:true,broadLabel:genre,weight:0.5};
+    });
+  }catch(e){ return []; }
 }
 
 async function fetchLeague(league, cities, startDate, endDate){
   if(!isNetlify()) return [];
-  var results=[];
-  function pushEvs(data){
-    (data.events||[]).forEach(function(ev){
-      results.push({id:ev.id,city:ev.city,state:ev.state,date:ev.date,name:ev.name,type:'team',venue:ev.venue,url:ev.url,broadMatch:true,broadLabel:league+' game',weight:0.5});
-    });
-  }
-  // Date params focus the 100-event TM cap on the user's date window.
-  // Without this, MLB (15 games/day) fills the cap in ~7 days — games in
-  // weeks 2-4 are never returned at all.
   var dateParams=(startDate?'&startDate='+startDate:'')+(endDate?'&endDate='+endDate:'');
   try{
-    var r0=await fetch('/api/concerts?league='+encodeURIComponent(league.toLowerCase())+dateParams);
-    pushEvs(await r0.json());
-    // Expand per-city calls with metro aliases so stadium cities outside the
-    // user's exact city name are covered (Globe Life Field is in Arlington, not Dallas).
-    // User's own cities first (home + every saved travel city). A city-scoped TM
-    // query stays under the 100-result cap and returns that city's COMPLETE slate,
-    // so each saved city needs its own call. The global call above only covers the
-    // soonest ~week (MLB is ~15 games/day, filling the cap fast), so any user city
-    // that doesn't get its own per-city call falls back to that week — too few games.
-    // Previously only the first 3 suburbs per metro were queried — for New York
-    // that was Newark/Wantagh/East Hartford, skipping the Bronx and Flushing.
-    await fetchPooled(broadSearchCities(cities).map(function(c){
-      return '/api/concerts?league='+encodeURIComponent(league.toLowerCase())+'&city='+encodeURIComponent(c)+dateParams;
-    }),3,pushEvs);
-  }catch(e){}
-  return results;
+    return await fetchBroad('league='+encodeURIComponent(league.toLowerCase()),dateParams,cities,function(ev){
+      return {id:ev.id,city:ev.city,state:ev.state,date:ev.date,name:ev.name,type:'team',venue:ev.venue,url:ev.url,broadMatch:true,broadLabel:league+' game',weight:0.5};
+    });
+  }catch(e){ return []; }
 }
 
 // ── MOCK DATA ─────────────────────────────────────────────────────────────────
@@ -1171,6 +1212,7 @@ function getMockEvents(type, name){
 
 // ── MAIN FIND FLOW ────────────────────────────────────────────────────────────
 async function findMatches(){
+  await metrosReady;   // metro table drives search areas and travel estimates
   S.home=document.getElementById('homeInput').value.trim();
   var hasAny=S.cities.length||S.artists.length||S.teams.length||S.genres.length||S.leagues.length;
   if(!hasAny){
@@ -1226,7 +1268,7 @@ function runMatches(){
   var uc=S.cities.map(function(c){return (c.name||c).toLowerCase();});
   var ua=S.artists.map(function(a){return (a.name||a).toLowerCase();});
   var ut=S.teams.map(function(t){return (t.name||t).toLowerCase();});
-  var homeCityLower=S.home?(S.home.name||S.home).toLowerCase().split(',')[0].trim():'';
+  var homeCityLower=(S.home&&homeInNorthAmerica())?(S.home.name||S.home).toLowerCase():'';
 
   // Build alias lookup: lowercase metro -> [lowercase alias cities]
   var aliasMap={};
@@ -1241,14 +1283,17 @@ function runMatches(){
 
   // Does event e belong to the user's city c (lowercase)?
   function cityMatches(e,c){
+    if(!c)return false;
+    // A known metro: compare METROS, not names. eventMetro() uses the metro the
+    // event was searched in, then name/suburb lists (state-checked, so
+    // "Vancouver" never pulls in Vancouver, WA), then venue coordinates.
+    var mc=metroFor(c);
+    if(mc)return eventMetro(e)===mc;
     var cityLower=(e.city||'').toLowerCase();
-    if(!cityLower||!c)return false;            // an empty city used to match EVERY city
-    var key=metroKey(c);
-    // A known metro has known states, so a same-named place elsewhere isn't it:
-    // searching "Vancouver" must not pull in Vancouver, WA (or Portland, ME for "Portland").
-    if(key&&!stateFits(key,e.state))return false;
-    if(cityLower===c||cityLower.includes(c)||c.includes(cityLower))return true;
-    return !!key&&resolveMetro(e.city,e.state)===key;   // suburb of this metro
+    if(!cityLower)return false;            // an empty city used to match EVERY city
+    var cb=c.split(',')[0].trim();         // "lethbridge, ab" -> "lethbridge"
+    if(e.metro&&e.metro.toLowerCase()===cb)return true;   // searched around this place
+    return cityLower===cb||cityLower.includes(cb)||cb.includes(cityLower);
   }
 
   var matched=LIVE_EVENTS.filter(function(e){
@@ -1291,7 +1336,7 @@ function runMatches(){
   // first-class citizens. We slide a 3-day window to find the best combos.
   var byWin={};
   matched.sort(function(a,b){
-    var ma=resolveMetro(a.city,a.state),mb=resolveMetro(b.city,b.state);
+    var ma=eventMetro(a),mb=eventMetro(b);
     var cc=ma.localeCompare(mb);
     return cc!==0?cc:a.date.localeCompare(b.date);
   });
@@ -1300,7 +1345,7 @@ function runMatches(){
   // Events within [anchor, anchor+2] days join that window
   matched.forEach(function(e){
     var d=new Date(e.date+'T12:00:00');
-    var metro=resolveMetro(e.city,e.state); // normalise suburb → metro label (state breaks ties)
+    var metro=eventMetro(e); // suburb → metro label (search area, names, then coordinates)
     // Find open window: anchor within last 2 days (so window spans anchor to anchor+2)
     var bestKey=null,bestGap=Infinity;
     for(var k in byWin){
@@ -1335,7 +1380,8 @@ function runMatches(){
     var score=Math.round(weightedScore*30);
     if(artistHits&&teamHits)score+=20;  // cross-category bonus
     if(primaryHits>=2)score+=15;
-    var fh=getFlight(w.city);
+    var trip=travelInfo(w.city);
+    var fh=!trip?null:trip.kind==='home'?0:(trip.hours||null);
     if(fh===0)score+=10;
     else if(fh!==null&&fh>5)score-=10;
     else if(fh===null&&S.home)score-=5;
@@ -1542,24 +1588,24 @@ function buildCard(w){
   var primaryHits=w.primaryHits||1;
   var fd=w.firstDate||w.start,ld=w.lastDate||w.start;
   var dateStr=fmt(fd)===fmt(ld)?fmtY(fd):fmt(fd)+' – '+fmtY(ld);
-  var fh=w.fh;
   var firstEventDate = w.events[0] && w.events[0].date ? w.events[0].date : '';
   var lastEventDate = w.events.length > 0 ? (w.events[w.events.length-1].date || firstEventDate) : firstEventDate;
   var flightHtml='';
-  if(S.home){
-    if(fh===0){
-      flightHtml='<span class="flight-info"><strong>Home city</strong></span>';
-    } else {
-      var skyUrl=getSkyscannerUrl(w.city, firstEventDate, lastEventDate);
-      var originIATA=getCityIATA(S.home.split(',')[0].trim());
-      var destIATA=getCityIATA(w.city);
-      var flightLabel=fh!==null?'✈ '+originIATA+'→'+destIATA+' ~'+fh+'h':'✈ Search flights';
-      flightHtml='<a class="flight-link" href="'+skyUrl+'" target="_blank">'+flightLabel+'</a>';
-    }
+  var trip=travelInfo(w.city);   // null when no home city is set
+  if(trip&&trip.kind==='home'){
+    flightHtml='<span class="flight-info"><strong>Home city</strong></span>';
+  } else if(trip&&trip.kind==='drive'){
+    flightHtml='<span class="flight-info">🚗 ~'+trip.hours+'h drive</span>';
+  } else if(trip&&trip.kind==='fly'){
+    var flightUrl=getFlightUrl(w.city, firstEventDate, lastEventDate);
+    var flightLabel=(trip.hours&&trip.origin.iata&&trip.dest&&METROS[trip.dest])
+      ?'✈ '+trip.origin.iata+'→'+METROS[trip.dest].iata+' ~'+trip.hours+'h'
+      :trip.hours?'✈ ~'+trip.hours+'h · Search flights':'✈ Search flights';
+    if(flightUrl)flightHtml='<a class="flight-link" href="'+flightUrl+'" target="_blank">'+flightLabel+'</a>';
   }
   // Hotel link for any trip outside the home city (no origin needed, so it
   // renders even when no home city is set)
-  if(fh!==0){
+  if(!trip||trip.kind!=='home'){
     var hotelUrl=getHotelUrl(w.city, firstEventDate, lastEventDate);
     if(hotelUrl)flightHtml+='<a class="hotel-link" href="'+hotelUrl+'" target="_blank">🏨 Hotels</a>';
   }

@@ -27,24 +27,27 @@ NETLIFY_SITE_ID = "a95ffff4-a545-4cdd-8c61-fb72e4c153b7"
 BADGE_SUCCESS_FILL = "#BEF9C6"   # Netlify's light-green "success" deploy badge
 RATIO_FLOOR = 0.70               # league path must find >= 70% of team-path home games
 
-# (league, team as typed, TM venue city, keyword in game titles)
+# (league, team as typed, TM venue city, keyword in game titles, metro in public/metros.json)
 # Chosen to cover the quirks that have broken before: bare-"v" titles (Avalanche,
 # Nuggets, Dolphins), promo prefixes ("Luxury & Suites:"), suburb venue cities
 # (Sunrise, East Rutherford, Arlington, Bronx) and Canadian venues.
 PROBES = [
-    ("nhl", "Colorado Avalanche", "Denver",          "avalanche"),
-    ("nhl", "Vancouver Canucks",  "Vancouver",       "canucks"),
-    ("nhl", "Florida Panthers",   "Sunrise",         "panthers"),
-    ("nba", "Denver Nuggets",     "Denver",          "nuggets"),
-    ("nba", "Toronto Raptors",    "Toronto",         "raptors"),
-    ("nba", "Los Angeles Lakers", "Los Angeles",     "lakers"),
-    ("nfl", "Miami Dolphins",     "Miami",           "dolphins"),
-    ("nfl", "New York Giants",    "East Rutherford", "giants"),
-    ("nfl", "Dallas Cowboys",     "Arlington",       "cowboys"),
-    ("mlb", "New York Yankees",   "Bronx",           "yankees"),
-    ("mlb", "Houston Astros",     "Houston",         "astros"),
-    ("mlb", "Toronto Blue Jays",  "Toronto",         "blue jays"),
+    ("nhl", "Colorado Avalanche", "Denver",          "avalanche", "Denver"),
+    ("nhl", "Vancouver Canucks",  "Vancouver",       "canucks",   "Vancouver"),
+    ("nhl", "Florida Panthers",   "Sunrise",         "panthers",  "Miami"),
+    ("nba", "Denver Nuggets",     "Denver",          "nuggets",   "Denver"),
+    ("nba", "Toronto Raptors",    "Toronto",         "raptors",   "Toronto"),
+    ("nba", "Los Angeles Lakers", "Los Angeles",     "lakers",    "Los Angeles"),
+    ("nfl", "Miami Dolphins",     "Miami",           "dolphins",  "Miami"),
+    ("nfl", "New York Giants",    "East Rutherford", "giants",    "New York"),
+    ("nfl", "Dallas Cowboys",     "Arlington",       "cowboys",   "Dallas"),
+    ("mlb", "New York Yankees",   "Bronx",           "yankees",   "New York"),
+    ("mlb", "Houston Astros",     "Houston",         "astros",    "Houston"),
+    ("mlb", "Toronto Blue Jays",  "Toronto",         "blue jays", "Toronto"),
 ]
+
+METROS = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                       "..", "..", "public", "metros.json"), encoding="utf-8"))["metros"]
 
 JUNK = re.compile(r"\b(stadium tour|ballpark tour|classic tour|pregame|pre-game|glimpse|hands on history|pinstripe pass)\b", re.I)
 
@@ -80,10 +83,12 @@ def evaluate(team_home, league_hits):
 
 def check_leagues():
     rows, statuses = [], []
-    for league, team, city, kw in PROBES:
+    for league, team, city, kw, metro in PROBES:
         t = api({"team": team})
         time.sleep(1)
-        l = api({"league": league, "city": city})
+        # The website searches leagues by metro centre + radius, so test that path.
+        m = METROS[metro]
+        l = api({"league": league, "latlong": f"{m['lat']},{m['lon']}", "radius": m["r"]})
         time.sleep(1)
 
         errs = [d["error"] for d in (t, l) if d.get("error")]
@@ -92,7 +97,9 @@ def check_leagues():
         else:
             team_home = sum(1 for e in t.get("events", []) if (e.get("city") or "").lower() == city.lower())
             league_evs = l.get("events", [])
-            league_hits = sum(1 for e in league_evs if kw in (e.get("name") or "").lower())
+            # Same games as the team path: this team's title AND this venue city
+            league_hits = sum(1 for e in league_evs if kw in (e.get("name") or "").lower()
+                              and (e.get("city") or "").lower() == city.lower())
             junk = [e["name"] for e in league_evs if JUNK.search(e.get("name") or "")]
             status, note = evaluate(team_home, league_hits)
             if junk:
