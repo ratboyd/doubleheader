@@ -51,11 +51,12 @@ create index if not exists idx_prefs_home_city     on public.user_preferences(ho
 create index if not exists idx_prefs_travel_cities  on public.user_preferences using gin(travel_cities);
 create index if not exists idx_seen_events_user     on public.seen_events(user_id, tm_event_id);
 
--- Allow service role (used by Netlify functions) to insert seen_events
-create policy "Service role manages seen_events"
-  on public.seen_events for all
-  using (true)
-  with check (true);
+-- NOTE: no "service role" policy here. The service role key (used by the
+-- Netlify functions) BYPASSES RLS and needs none. A previous version created
+-- "Service role manages seen_events ... using (true) with check (true)", but a
+-- policy without a role applies to EVERY role, so it made this table readable
+-- and writable with the public anon key. Remove it on existing databases:
+drop policy if exists "Service role manages seen_events" on public.seen_events;
 
 -- Outbound click tracking (ticket / flight / hotel links) — written by the
 -- /api/track Netlify function with the service role. RLS is enabled with NO
